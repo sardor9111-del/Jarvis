@@ -111,6 +111,24 @@
             android:layout_height="wrap_content"
             android:text="Buyruqni yozib sinash" />
 
+        <Button
+            android:id="@+id/btnListen"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Buyruq aytish (chaqiruv so'zisiz)" />
+
+        <Button
+            android:id="@+id/btnSayTest"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Ovozli javobni sinash" />
+
+        <Button
+            android:id="@+id/btnTts"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Ovoz sozlamalari (javob ovozi)" />
+
         <TextView
             android:id="@+id/help"
             android:layout_width="match_parent"

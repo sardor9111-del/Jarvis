@@ -48,8 +48,10 @@ public class MainActivity extends Activity implements Bus.Listener {
             + "• «Hey Jarvis, YouTube'da Shoxrux qo'shiqlarini qidir»\n"
             + "• «Hey Jarvis, to'xta»\n\n"
             + "Faqat «Hey Jarvis» deb to'xtasangiz — «dit» ovozi chiqadi, 8 soniya ichida buyruqni ayting.\n"
+            + "«Buyruq aytish» tugmasi yoki bildirishnomadagi «Gapiring» — chaqiruv so'zisiz buyruq beradi.\n"
+            + "Javob ovozi eshitilmasa: «Ovozli javobni sinash» ni bosing va jurnalni o'qing.\n"
             + "Jurnalda «(chaqiruvsiz)» qatorlari — telefon nimani eshitganini ko'rsatadi. «Jarvis» boshqacha "
-            + "eshitilsa, o'sha so'zni chaqiruv so'zlariga qo'shib qo'ying.";
+            + "eshitilsa, o'sha so'zni chaqiruv so'zlariga vergul bilan qo'shib qo'ying.";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -66,8 +68,8 @@ public class MainActivity extends Activity implements Bus.Listener {
         EditText wake = findViewById(R.id.wakeWords);
         wake.setText(prefs.getString("wake", JarvisService.DEFAULT_WAKE));
         findViewById(R.id.btnSaveWake).setOnClickListener(v -> {
-            String w = wake.getText().toString().trim();
-            if (w.isEmpty()) w = JarvisService.DEFAULT_WAKE;
+            String w = wake.getText().toString().trim().replaceAll("\\s*[,;/|\\n]+\\s*", ", ");
+            if (w.replaceAll("[, ]", "").isEmpty()) w = JarvisService.DEFAULT_WAKE;
             prefs.edit().putString("wake", w).apply();
             wake.setText(w);
             Toast.makeText(this, "Saqlandi: " + w, Toast.LENGTH_SHORT).show();
@@ -97,8 +99,17 @@ public class MainActivity extends Activity implements Bus.Listener {
             open(i, null, REQ_ZIP);
         });
         findViewById(R.id.btnTest).setOnClickListener(v -> testDialog());
+        findViewById(R.id.btnListen).setOnClickListener(v -> toService(JarvisService.ACTION_LISTEN));
+        findViewById(R.id.btnSayTest).setOnClickListener(v -> toService(JarvisService.ACTION_SAY_TEST));
+        findViewById(R.id.btnTts).setOnClickListener(v -> open(
+                new Intent("com.android.settings.TTS_SETTINGS"), new Intent(Settings.ACTION_SETTINGS)));
 
         if (missingPermissions().length > 0) askPermissions();
+    }
+
+    private void toService(String action) {
+        if (!JarvisService.running) { Toast.makeText(this, "Avval yordamchini yoqing", Toast.LENGTH_SHORT).show(); return; }
+        startService(new Intent(this, JarvisService.class).setAction(action));
     }
 
     private void open(Intent first, Intent fallback) { open(first, fallback, -1); }

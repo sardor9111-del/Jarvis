@@ -20,6 +20,7 @@ import android.database.Cursor;
 import android.graphics.drawable.Icon;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.net.Uri;
@@ -35,6 +36,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 import android.telecom.TelecomManager;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
@@ -67,6 +69,8 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     public static final String ACTION_STOP = "uz.sayfiddin.jarvis.STOP";
     public static final String ACTION_TEXT = "uz.sayfiddin.jarvis.TEXT";
     public static final String EXTRA_TEXT = "text";
+    public static final String ACTION_LISTEN = "uz.sayfiddin.jarvis.LISTEN";   // chaqiruv so'zisiz buyruq
+    public static final String ACTION_SAY_TEST = "uz.sayfiddin.jarvis.SAY_TEST";
     public static final String PREFS = "jarvis";
     public static final String DEFAULT_WAKE = Wake.DEFAULT;
 
@@ -88,6 +92,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     private SpeechService speech;
     private TextToSpeech tts;
     private boolean ttsOk;
+    private boolean ttsRussian;                // ruscha ovoz tanlangan — matn rus harflarida o'qiladi
     private PowerManager.WakeLock wakeLock;
     private AudioManager audio;
     private boolean smsReceiverRegistered;
@@ -104,6 +109,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     private boolean stoppedByCall;
     private final Map<String, Runnable> afterSpeech = new HashMap<>();
     private int utteranceSeq;
+    private boolean volumeHintShown;
 
     private volatile List<Contact> contacts = new ArrayList<>();
     private volatile long contactsLoadedAt;
@@ -137,6 +143,16 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_LISTEN.equals(intent.getAction())) {
+            awaitCommandUntil = SystemClock.uptimeMillis() + COMMAND_WINDOW_MS;
+            Bus.log("Buyruqni ayting (8 soniya)...");
+            beep();
+            return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_SAY_TEST.equals(intent.getAction())) {
+            sayTest();
             return START_NOT_STICKY;
         }
         if (intent != null && ACTION_TEXT.equals(intent.getAction())) {
@@ -181,12 +197,15 @@ public class JarvisService extends Service implements RecognitionListener, TextT
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, JarvisService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        PendingIntent listen = PendingIntent.getService(this, 2, new Intent(this, JarvisService.class).setAction(ACTION_LISTEN),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_mic)
                 .setContentTitle("Jarvis tinglayapti")
                 .setContentText("Chaqiruv: " + prefs().getString("wake", DEFAULT_WAKE))
                 .setContentIntent(open)
                 .setOngoing(true)
+                .addAction(new Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_mic), "Gapiring", listen).build())
                 .addAction(new Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_mic), "To'xtatish", stop).build())
                 .build();
         try {
@@ -742,20 +761,60 @@ public class JarvisService extends Service implements RecognitionListener, TextT
 
     @Override
     public void onInit(int status) {
-        if (status != TextToSpeech.SUCCESS || tts == null) { Bus.log("Ovozli javob (TTS) ishlamadi — javoblar ekranda chiqadi."); return; }
-        // O'zbek ovozi kam telefonda bor; bo'lmasa turkcha — lotin harflarini yaxshi o'qiydi
-        Locale[] tryLocales = {new Locale("uz", "UZ"), new Locale("uz"), new Locale("tr", "TR")};
-        for (Locale l : tryLocales) {
-            int r = tts.isLanguageAvailable(l);
-            if (r >= TextToSpeech.LANG_AVAILABLE) { tts.setLanguage(l); Bus.log("Ovoz tili: " + l); break; }
+        if (status != TextToSpeech.SUCCESS || tts == null) {
+            Bus.log("Ovozli javob (TTS) ishlamadi — javoblar ekranda chiqadi. «Ovoz sozlamalari»dan Google ovozini tanlang.");
+            return;
         }
+        try {
+            tts.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+        } catch (Exception ignored) {}
+        chooseVoice();
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
             @Override public void onStart(String id) {}
             @Override public void onDone(String id) { h.post(() -> finishUtterance(id)); }
-            @Override public void onError(String id) { h.post(() -> finishUtterance(id)); }
+            @Override public void onError(String id) {
+                h.post(() -> { Bus.log("Ovoz chiqmadi (TTS xatosi)."); finishUtterance(id); });
+            }
+            @Override public void onError(String id, int code) {
+                h.post(() -> { Bus.log("Ovoz chiqmadi (TTS xatosi " + code + "). «Ovoz sozlamalari»ni tekshiring."); finishUtterance(id); });
+            }
             @Override public void onStop(String id, boolean interrupted) { h.post(() -> finishUtterance(id)); }
         });
         ttsOk = true;
+    }
+
+    /**
+     * O'zbek ovozi kam telefonda bor. Navbat: o'zbek → turk (lotin harflarini yaxshi o'qiydi) →
+     * rus (matn rus harflariga o'girib o'qiladi) → telefon standarti. O'rnatilmagan ovoz tanlanmaydi.
+     */
+    private void chooseVoice() {
+        Locale[] tryLocales = {new Locale("uz", "UZ"), new Locale("uz"), new Locale("tr", "TR"), new Locale("ru", "RU")};
+        for (Locale l : tryLocales) {
+            int r;
+            try { r = tts.setLanguage(l); } catch (Exception e) { continue; }
+            if (r < TextToSpeech.LANG_AVAILABLE) continue;
+            Voice v = null;
+            try { v = tts.getVoice(); } catch (Exception ignored) {}
+            if (v != null && v.getFeatures() != null
+                    && v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
+            ttsRussian = "ru".equals(l.getLanguage());
+            Bus.log("Ovoz tili: " + l + (v != null ? " (" + v.getName() + ")" : ""));
+            return;
+        }
+        try { tts.setLanguage(Locale.getDefault()); } catch (Exception ignored) {}
+        ttsRussian = false;
+        Bus.log("O'zbek, turk va rus ovozi topilmadi — telefonning standart ovozi ishlatiladi. "
+                + "«Ovoz sozlamalari»da Google ovozini tanlab, turkcha ovozni yuklab oling.");
+    }
+
+    private void sayTest() {
+        int vol = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        if (vol == 0) Bus.log("Media ovozi 0 da — telefonning ovoz tugmasi bilan balandlating.");
+        if (!prefs().getBoolean("speak", true)) Bus.log("«Ovoz bilan javob bersin» o'chiq.");
+        if (tts == null || !ttsOk) Bus.log("Ovoz dvigateli hali tayyor emas yoki ishlamadi.");
+        say("Salom! Men Jarvisman. Ovozim eshitilyaptimi?", null);
     }
 
     private void finishUtterance(String id) {
@@ -770,20 +829,24 @@ public class JarvisService extends Service implements RecognitionListener, TextT
 
     private void say(String text, Runnable after) {
         Bus.log("Jarvis: " + text);
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();     // javob doim ekranda ham ko'rinadi
         boolean speak = prefs().getBoolean("speak", true);
         if (!speak || !ttsOk) {
-            Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
             if (after != null) h.postDelayed(after, 300);
             return;
+        }
+        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 && !volumeHintShown) {
+            volumeHintShown = true;
+            Bus.log("Media ovozi 0 da — javobni eshitish uchun ovozni balandlating.");
         }
         String id = "u" + (++utteranceSeq);
         afterSpeech.put(id, after);
         pausedBySpeech = true;
         applyPause();
-        int r = tts.speak(text, TextToSpeech.QUEUE_ADD, null, id);
+        int r = tts.speak(ttsRussian ? Text.toCyrillic(text) : text, TextToSpeech.QUEUE_ADD, null, id);
         if (r != TextToSpeech.SUCCESS) {
             // Gapira olmadi — tinglashni to'xtatib qo'ymaslik uchun darhol davom etamiz
-            Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+            Bus.log("Ovoz chiqmadi (TTS rad etdi).");
             finishUtterance(id);
             return;
         }

@@ -87,6 +87,22 @@ public class CommandParserTest {
         assertEquals(-1, Wake.end(tok("bugun havo yaxshi ekan"), w));
         assertEquals(-1, Wake.end(tok("javob ber"), w));
         assertEquals(-1, Wake.end(tok("darvoza ochiq"), w));
+        // telefondagi haqiqiy eshitilish: «ey jarvis soat nechi»
+        assertEquals(1, Wake.end(tok("ey jarvis soat nechi"), w));
+        assertEquals(Command.Type.TIME, CommandParser.parse("soat nechi").type);
+        assertEquals(Command.Type.TIME, CommandParser.parse("soat nechi bo'ldi").type);
+        // talaffuzga yaqin shakllar
+        assertEquals(1, Wake.end(tok("hay jarbis"), w));
+        assertEquals(0, Wake.end(tok("charvis soat nechi"), w));
+        assertEquals(0, Wake.end(tok("djarviz"), w));
+        assertEquals(0, Wake.end(tok("jorvis chiroqni yoq"), w));
+        // foydalanuvchi «/» bilan yozsa ham va standart so'z doim ishlaydi
+        assertEquals(1, Wake.end(tok("ey jarvis soat nechi"), "Hey Jarvis / Jarvis"));
+        assertEquals(1, Wake.end(tok("ey jarvis"), "yordamchi"));
+        assertEquals(0, Wake.end(tok("yordamchi soat nechi"), "yordamchi"));
+        assertEquals(-1, Wake.end(tok("jarayon tugadi"), w));
+        assertEquals(-1, Wake.end(tok("jamshid kelsin"), w));
+        assertEquals(-1, Wake.end(tok("servis markazi"), w));
     }
 
     @Test public void yesNo() {

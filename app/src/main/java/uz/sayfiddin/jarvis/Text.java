@@ -91,4 +91,28 @@ public final class Text {
         if (n.size() > q.size()) score -= 0.03 * (n.size() - q.size());
         return score;
     }
+
+    /** Lotin o'zbekchani rus harflariga o'giradi — ruscha ovoz o'zbekcha gapni shunday to'g'riroq o'qiydi. */
+    public static String toCyrillic(String s) {
+        if (s == null) return "";
+        String t = s.replace('\u2019', '\'').replace('\u02BB', '\'').replace('\u02BC', '\'').replace('`', '\'').replace('\u2018', '\'');
+        String[][] multi = {
+                {"o'", "у"}, {"O'", "У"}, {"g'", "г"}, {"G'", "Г"}, {"sh", "ш"}, {"Sh", "Ш"}, {"SH", "Ш"},
+                {"ch", "ч"}, {"Ch", "Ч"}, {"CH", "Ч"}, {"ya", "я"}, {"Ya", "Я"}, {"yo", "ё"}, {"Yo", "Ё"},
+                {"yu", "ю"}, {"Yu", "Ю"}, {"ye", "е"}, {"Ye", "Е"}, {"ng", "нг"}};
+        for (String[] m : multi) t = t.replace(m[0], m[1]);
+        String lat = "abdefghijklmnopqrstuvxyzABDEFGHIJKLMNOPQRSTUVXYZ";
+        String cyr = "абдэфгхижклмнопкрстувхйзАБДЭФГХИЖКЛМНОПКРСТУВХЙЗ";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            int k = lat.indexOf(c);
+            if (k < 0) { sb.append(c == '\'' ? 'ъ' : c); continue; }
+            char out = cyr.charAt(k);
+            // «e» so'z ichida «е», so'z boshida «э»
+            if ((c == 'e' || c == 'E') && i > 0 && Character.isLetter(t.charAt(i - 1))) out = c == 'e' ? 'е' : 'Е';
+            sb.append(out);
+        }
+        return sb.toString();
+    }
 }

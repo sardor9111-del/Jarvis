@@ -10,15 +10,28 @@ android {
         applicationId = "uz.sayfiddin.jarvis"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.2.1"
         ndk {
             // Zamonaviy telefonlar uchun yetarli, APK hajmini kichraytiradi
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
+    signingConfigs {
+        // Doimiy kalit: har yangi yig'ishni eski ilova ustidan, o'chirmasdan o'rnatish mumkin
+        getByName("debug") {
+            storeFile = file("jarvis-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }

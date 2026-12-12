@@ -26,6 +26,7 @@ public final class CommandParser {
     public static Command parse(String normalized) {
         List<String> t = Text.tokens(normalized);
         while (!t.isEmpty() && FILLER.contains(t.get(0))) t.remove(0);   // faqat gap boshidagi
+        canon(t);
         if (t.isEmpty()) return Command.of(Command.Type.UNKNOWN);
         String s = String.join(" ", t);
 
@@ -44,7 +45,7 @@ public final class CommandParser {
             return timer(t);
 
         // --- vaqt / sana ---
-        if ((anyEq(t, "soat", "vaqt") && anyStarts(t, "necha", "qancha", "nechchi")) || s.contains("soat nechi"))
+        if ((anyEq(t, "soat", "vaqt") && anyStarts(t, "necha", "nechi", "qancha", "nechchi")) || s.contains("soat nechi"))
             return Command.of(Command.Type.TIME);
         if (anyEq(t, "sana") || (anyEq(t, "bugun") && anyStarts(t, "necha", "qaysi", "sana", "nechanchi")))
             return Command.of(Command.Type.DATE);
@@ -127,6 +128,40 @@ public final class CommandParser {
     }
 
     // ---------------------------------------------------------------------
+
+    /**
+     * Noto'g'ri eshitilgan buyruq so'zlarini to'g'rilaydi: «qongiroq» o'rniga «qungiroq», «budelnik», «taymir»,
+     * «chiroqi» kabi. Faqat 5+ harfli so'zlar va juda yaqin (≥ 0.8) o'xshashlik — ismlar buzilmasin.
+     */
+    /** Uzun buyruq so'zlari: xato eshitilsa ham (bitta-ikkita harf farqi) shu so'zga to'g'rilanadi. */
+    static final String[] KEYWORDS = {"qongiroq", "budilnik", "taymer", "telegram", "chiroq", "fonarik",
+            "balandlat", "pasaytir", "youtube", "kamera", "sozlama", "yordam", "nechanchi", "toxtat",
+            "daqiqa", "soniya", "telefon", "internet", "bluetooth"};
+
+    /**
+     * Vosk ba'zan so'zni biroz boshqacha eshitadi: «qungiroq», «budelnik», «chiroqi», «balandlatgin».
+     * 5+ harfli so'z kalit so'zga 80% o'xshasa — kalit so'zga almashtiramiz (qo'shimchasi saqlanadi).
+     */
+    static void canon(List<String> t) {
+        for (int i = 0; i < t.size(); i++) {
+            String w = t.get(i);
+            if (w.length() < 5) continue;
+            boolean known = false;
+            for (String k : KEYWORDS) if (w.startsWith(k) || k.startsWith(w)) { known = true; break; }
+            if (known) continue;
+            String core = Text.stripSuffix(w);
+            String best = null;
+            double bestS = 0;
+            boolean viaCore = false;
+            for (String k : KEYWORDS) {
+                double whole = Text.sim(w, k), part = core.equals(w) ? 0 : Text.sim(core, k);
+                if (whole > bestS) { bestS = whole; best = k; viaCore = false; }
+                if (part > bestS) { bestS = part; best = k; viaCore = true; }
+            }
+            if (best != null && bestS >= 0.8)
+                t.set(i, viaCore ? best + w.substring(core.length()) : best);   // «qungiroqqa» → «qongiroqqa»
+        }
+    }
 
     private static Command sms(List<String> t, int k) {
         int dative = dativeIndex(t, k);

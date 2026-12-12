@@ -47,7 +47,9 @@ public class MainActivity extends Activity implements Bus.Listener {
             + "• «Hey Jarvis, kamerani och» / «Play Marketni och»\n"
             + "• «Hey Jarvis, YouTube'da Shoxrux qo'shiqlarini qidir»\n"
             + "• «Hey Jarvis, to'xta»\n\n"
-            + "Faqat «Hey Jarvis» deb to'xtasangiz — «dit» ovozi chiqadi, 8 soniya ichida buyruqni ayting.\n"
+            + "Faqat «Hey Jarvis» deb to'xtasangiz — «dit» ovozi chiqadi, keyin buyruqni ayting. Buyruqni Google tanib "
+            + "oladi (internet kerak), shuning uchun o'zbekcha gapni ancha aniq tushunadi.\n"
+            + "Jarvis sizni yaxshi tanimasa: «Chaqiruv so'zini o'rgatish» ni bosing va «Hey Jarvis» ni 3 marta ayting.\n"
             + "«Buyruq aytish» tugmasi yoki bildirishnomadagi «Gapiring» — chaqiruv so'zisiz buyruq beradi.\n"
             + "Javob ovozi eshitilmasa: «Ovozli javobni sinash» ni bosing va jurnalni o'qing.\n"
             + "Jurnalda «(chaqiruvsiz)» qatorlari — telefon nimani eshitganini ko'rsatadi. «Jarvis» boshqacha "
@@ -78,6 +80,16 @@ public class MainActivity extends Activity implements Bus.Listener {
         CheckBox speak = findViewById(R.id.cbSpeak);
         speak.setChecked(prefs.getBoolean("speak", true));
         speak.setOnCheckedChangeListener((c, on) -> prefs.edit().putBoolean("speak", on).apply());
+
+        CheckBox google = findViewById(R.id.cbGoogle);
+        google.setChecked(prefs.getBoolean("google", true));
+        google.setOnCheckedChangeListener((c, on) -> prefs.edit().putBoolean("google", on).apply());
+
+        findViewById(R.id.btnTeach).setOnClickListener(v -> {
+            if (!JarvisService.running) { Toast.makeText(this, "Avval Jarvisni yoqing.", Toast.LENGTH_SHORT).show(); return; }
+            toService(JarvisService.ACTION_TEACH);
+            Toast.makeText(this, "«Hey Jarvis» deb 3 marta ayting, har safar signalni kuting.", Toast.LENGTH_LONG).show();
+        });
 
         toggle.setOnClickListener(v -> {
             if (JarvisService.running) {
@@ -130,6 +142,7 @@ public class MainActivity extends Activity implements Bus.Listener {
         super.onResume();
         Bus.setListener(this);
         log.setText(Bus.history());
+        ((EditText) findViewById(R.id.wakeWords)).setText(prefs.getString("wake", JarvisService.DEFAULT_WAKE));
         refresh();
     }
 
@@ -221,7 +234,11 @@ public class MainActivity extends Activity implements Bus.Listener {
     }
 
     // Bus.Listener
-    @Override public void onLog(String line) { log.setText(Bus.history()); }   // oxirgi 150 qator
+    @Override public void onLog(String line) {
+        log.setText(Bus.history());   // oxirgi 150 qator
+        if (line != null && line.contains("Chaqiruv so'zlari:"))   // o'rgatish tugadi — maydonni yangilaymiz
+            ((EditText) findViewById(R.id.wakeWords)).setText(prefs.getString("wake", JarvisService.DEFAULT_WAKE));
+    }
 
     @Override public void onState(String s) { refresh(); }
 

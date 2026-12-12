@@ -10,8 +10,8 @@ android {
         applicationId = "uz.sayfiddin.jarvis"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.3"
         ndk {
             // Zamonaviy telefonlar uchun yetarli, APK hajmini kichraytiradi
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

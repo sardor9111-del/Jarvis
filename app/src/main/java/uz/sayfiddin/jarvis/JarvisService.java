@@ -9,6 +9,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -21,10 +22,12 @@ import android.graphics.drawable.Icon;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -34,6 +37,9 @@ import android.provider.AlarmClock;
 import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.speech.RecognitionService;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
@@ -42,6 +48,7 @@ import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.vosk.LibVosk;
 import org.vosk.LogLevel;
@@ -54,6 +61,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -71,6 +79,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     public static final String EXTRA_TEXT = "text";
     public static final String ACTION_LISTEN = "uz.sayfiddin.jarvis.LISTEN";   // chaqiruv so'zisiz buyruq
     public static final String ACTION_SAY_TEST = "uz.sayfiddin.jarvis.SAY_TEST";
+    public static final String ACTION_TEACH = "uz.sayfiddin.jarvis.TEACH";     // chaqiruv so'zini o'rgatish
     public static final String PREFS = "jarvis";
     public static final String DEFAULT_WAKE = Wake.DEFAULT;
 
@@ -98,6 +107,17 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     private boolean smsReceiverRegistered;
 
     private long awaitCommandUntil;
+
+    // Buyruqni Google orqali tanish (aniqroq). Xato bo'lsa bir muddat Vosk bilan ishlaymiz.
+    private SpeechRecognizer google;
+    private long googleOffUntil;
+    private AudioFocusRequest focus;
+
+    // Chaqiruv so'zini o'rgatish: foydalanuvchi 3 marta aytadi, telefon nimani eshitsa — o'shani eslab qoladi
+    private int teachLeft;
+    private final List<String> taught = new ArrayList<>();
+
+    private static final int SRC_VOSK = 0, SRC_TYPED = 1, SRC_GOOGLE = 2;
     private Runnable pendingAction;           // "Yuboraymi?" — tasdiq kutilmoqda
     private long pendingUntil;
     private Contact pendingSmsTo;             // "Nima deb yozay?" — SMS matni kutilmoqda
@@ -146,9 +166,14 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             return START_NOT_STICKY;
         }
         if (intent != null && ACTION_LISTEN.equals(intent.getAction())) {
-            awaitCommandUntil = SystemClock.uptimeMillis() + COMMAND_WINDOW_MS;
-            Bus.log("Buyruqni ayting (8 soniya)...");
-            beep();
+            Bus.log("Buyruqni ayting...");
+            listenNext();
+            return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_TEACH.equals(intent.getAction())) {
+            teachLeft = 3;
+            taught.clear();
+            say("Hey Jarvis deb uch marta ayting. Har safar signalni kuting.", this::beep);
             return START_NOT_STICKY;
         }
         if (intent != null && ACTION_SAY_TEST.equals(intent.getAction())) {
@@ -159,7 +184,9 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             String t = intent.getStringExtra(EXTRA_TEXT);
             if (t != null && !t.trim().isEmpty()) {
                 Bus.log("Yozildi: " + t);
-                onHeard(t, true);
+                List<String> one = new ArrayList<>();
+                one.add(t);
+                onHeard(one, SRC_TYPED);
             }
         }
         return START_NOT_STICKY;
@@ -169,6 +196,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     public void onDestroy() {
         running = false;
         h.removeCallbacksAndMessages(null);
+        if (google != null) { try { google.destroy(); } catch (Exception ignored) {} google = null; }
         stopListening();
         bg.shutdownNow();
         Model m = model;
@@ -248,9 +276,10 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     }
 
     private void startListening() {
-        if (!running || model == null || speech != null || stoppedByCall) return;
+        if (!running || model == null || speech != null || stoppedByCall || google != null) return;
         try {
             recognizer = new Recognizer(model, 16000.0f);
+            recognizer.setMaxAlternatives(3);      // «jarvis»ni boshqacha eshitsa ham, 2-3-variantda topiladi
             speech = new SpeechService(recognizer, 16000.0f);
             if (!speech.startListening(this)) throw new IllegalStateException("mikrofon band");
             applyPause();
@@ -299,9 +328,9 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     // Vosk RecognitionListener (natijalar asosiy oqimda keladi)
     @Override public void onPartialResult(String hypothesis) {}
 
-    @Override public void onResult(String hypothesis) { onHeard(textOf(hypothesis), false); }
+    @Override public void onResult(String hypothesis) { onHeard(textsOf(hypothesis), SRC_VOSK); }
 
-    @Override public void onFinalResult(String hypothesis) { onHeard(textOf(hypothesis), false); }
+    @Override public void onFinalResult(String hypothesis) { onHeard(textsOf(hypothesis), SRC_VOSK); }
 
     @Override public void onError(Exception e) {
         Bus.log("Tinglash xatosi: " + e.getMessage());
@@ -314,86 +343,274 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         h.postDelayed(this::startListening, 500);
     }
 
-    private static String textOf(String json) {
-        try { return new JSONObject(json).optString("text", ""); } catch (Exception e) { return ""; }
+    /** Vosk natijasi: bitta matn yoki bir nechta variant (eng ehtimolligi birinchi). */
+    private static List<String> textsOf(String json) {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONObject o = new JSONObject(json);
+            JSONArray a = o.optJSONArray("alternatives");
+            if (a != null) {
+                for (int i = 0; i < a.length(); i++) {
+                    String t = a.getJSONObject(i).optString("text", "").trim();
+                    if (!t.isEmpty() && !out.contains(t)) out.add(t);
+                }
+            } else {
+                String t = o.optString("text", "").trim();
+                if (!t.isEmpty()) out.add(t);
+            }
+        } catch (Exception ignored) {}
+        return out;
     }
 
     // ------------------------------------------------------------------ eshitilgan gapni tahlil
 
-    /** @param typed true — «Buyruqni yozib sinash» oynasidan; chaqiruv so'zi shart emas. */
-    private void onHeard(String raw, boolean typed) {
-        if (raw == null || raw.trim().isEmpty()) return;
-        String n = Text.norm(raw);
+    /**
+     * @param alts eshitilgan gap variantlari (birinchisi eng ehtimolli)
+     * @param src  SRC_VOSK — doimiy tinglash; SRC_TYPED / SRC_GOOGLE — to'g'ridan-to'g'ri buyruq yoki javob,
+     *             chaqiruv so'zi shart emas
+     */
+    private void onHeard(List<String> alts, int src) {
+        if (alts == null || alts.isEmpty()) return;
+        boolean direct = src != SRC_VOSK;
+        String raw = alts.get(0);
         long now = SystemClock.uptimeMillis();
-        List<String> tok = Text.tokens(n);
-        int w = Wake.end(tok, wakes());
+
+        // 0) chaqiruv so'zini o'rgatish
+        if (teachLeft > 0 && src == SRC_VOSK) { learnWake(raw); return; }
+
+        // chaqiruv so'zini har bir variantdan qidiramiz
+        int w = -1;
+        List<String> wTok = null;
+        String wAlt = null;
+        if (!direct) {
+            for (String a : alts) {
+                List<String> t = Text.tokens(Text.norm(a));
+                int k = Wake.end(t, wakes());
+                if (k >= 0) { w = k; wTok = t; wAlt = a; break; }
+            }
+        }
+        boolean answerExpected = direct || w < 0;
 
         // 1) tasdiq kutilmoqda ("Yuboraymi?")
-        if (pendingAction != null && now < pendingUntil && w < 0) {
+        if (pendingAction != null && now < pendingUntil && answerExpected) {
             Bus.log("Javob: " + raw);
-            if (Wake.isNo(tok)) {
+            int yn = yesNo(alts);
+            if (yn < 0) {
                 pendingAction = null;
                 say("Bekor qildim.", null);
-            } else if (Wake.isYes(tok)) {
+            } else if (yn > 0) {
                 Runnable r = pendingAction;
                 pendingAction = null;
                 r.run();
             } else {
-                say("Ha yoki yo'q deng.", () -> pendingUntil = SystemClock.uptimeMillis() + CONFIRM_WINDOW_MS);
+                say("Ha yoki yo'q deng.", () -> { pendingUntil = SystemClock.uptimeMillis() + CONFIRM_WINDOW_MS; listenNext(); });
             }
             return;
         }
         // 2) SMS matni kutilmoqda ("Nima deb yozay?")
-        if (pendingSmsTo != null && now < pendingSmsUntil && w < 0) {
+        if (pendingSmsTo != null && now < pendingSmsUntil && answerExpected) {
             Contact to = pendingSmsTo;
             pendingSmsTo = null;
-            if (Wake.isNo(tok) && tok.size() <= 2) { say("Bekor qildim.", null); return; }
+            if (yesNo(alts) < 0 && Text.tokens(Text.norm(raw)).size() <= 2) { say("Bekor qildim.", null); return; }
             confirmSms(to, raw.trim());
             return;
         }
         // 3) savolga javob ("Kimga qo'ng'iroq qilay?" → "Onamga")
-        if (pendingSuffix != null && now < pendingSuffixUntil && w < 0) {
+        if (pendingSuffix != null && now < pendingSuffixUntil && answerExpected) {
             String suffix = pendingSuffix;
             pendingSuffix = null;
             Bus.log("Javob: " + raw);
-            if (Wake.isNo(tok) && tok.size() <= 2) { say("Bekor qildim.", null); return; }
-            handleCommand(n + " " + suffix);
+            if (yesNo(alts) < 0 && Text.tokens(Text.norm(raw)).size() <= 2) { say("Bekor qildim.", null); return; }
+            List<String> withSuffix = new ArrayList<>();
+            for (String a : alts) withSuffix.add(Text.norm(a) + " " + suffix);
+            handleCommand(withSuffix);
             return;
         }
         // 4) chaqiruv so'zi
         if (w >= 0) {
-            Bus.log("Eshitdim: " + raw);
-            List<String> rest = tok.subList(w + 1, tok.size());
-            if (rest.isEmpty()) {
-                awaitCommandUntil = now + COMMAND_WINDOW_MS;
-                beep();
-            } else {
-                handleCommand(String.join(" ", rest));
+            Bus.log("Eshitdim: " + wAlt);
+            awaitCommandUntil = 0;
+            // chaqiruvdan keyingi qism — chaqiruv topilgan barcha variantlardan
+            List<String> rests = new ArrayList<>();
+            for (String a : alts) {
+                List<String> t = Text.tokens(Text.norm(a));
+                int k = Wake.end(t, wakes());
+                if (k >= 0 && k + 1 < t.size()) rests.add(String.join(" ", t.subList(k + 1, t.size())));
             }
+            if (rests.isEmpty() && w + 1 < wTok.size()) rests.add(String.join(" ", wTok.subList(w + 1, wTok.size())));
+            Command c = bestCommand(rests);
+            if (c != null) { execute(c); return; }
+            if (!rests.isEmpty()) Bus.log("Buyruq tushunilmadi: " + rests.get(0) + " — qaytadan ayting.");
+            listenNext();          // «Hey Jarvis» → signal → buyruqni ayting
             return;
         }
-        // 5) chaqiruvdan keyingi gap yoki yozib sinash
-        if (typed || now < awaitCommandUntil) {
+        // 5) chaqiruvdan keyingi gap, Google orqali buyruq yoki yozib sinash
+        if (direct || now < awaitCommandUntil) {
             awaitCommandUntil = 0;
-            if (!typed) Bus.log("Eshitdim: " + raw);
-            handleCommand(n);
+            if (src == SRC_VOSK) Bus.log("Eshitdim: " + raw);
+            List<String> norm = new ArrayList<>();
+            for (String a : alts) norm.add(Text.norm(a));
+            handleCommand(norm);
             return;
         }
         // Chaqiruv so'zi sozlash uchun: model nimani eshitganini jurnalda ko'rsatamiz
         Bus.log("(chaqiruvsiz) " + (raw.length() > 60 ? raw.substring(0, 60) + "…" : raw));
     }
 
+    /** 1 — ha, -1 — yo'q, 0 — tushunarsiz. Variantlarning birortasida aniq javob bo'lsa olinadi. */
+    private static int yesNo(List<String> alts) {
+        for (String a : alts) {
+            List<String> t = Text.tokens(Text.norm(a));
+            if (Wake.isNo(t)) return -1;
+            if (Wake.isYes(t)) return 1;
+        }
+        return 0;
+    }
+
+    /** Variantlardan birinchi tushunilgan buyruq yoki null. */
+    private static Command bestCommand(List<String> normalizedAlts) {
+        for (String a : normalizedAlts) {
+            Command c = CommandParser.parse(a);
+            if (c.type != Command.Type.UNKNOWN) return c;
+        }
+        return null;
+    }
+
+    private void learnWake(String raw) {
+        String n = Text.norm(raw).trim();
+        if (n.replace(" ", "").length() < 4) return;          // juda qisqa — tasodifiy shovqin
+        taught.add(n);
+        teachLeft--;
+        Bus.log("O'rgatish " + taught.size() + "/3: " + raw);
+        if (teachLeft > 0) { beep(); return; }
+        LinkedHashSet<String> all = new LinkedHashSet<>();
+        for (String x : wakes().split("[,;/|\\n]+")) if (!x.trim().isEmpty()) all.add(Text.norm(x).trim());
+        all.addAll(taught);
+        String joined = String.join(", ", all);
+        prefs().edit().putString("wake", joined).apply();
+        Bus.log("Chaqiruv so'zlari: " + joined);
+        say("O'rgandim. Endi Hey Jarvis deb sinab ko'ring.", null);
+    }
+
+    // ------------------------------------------------------------------ buyruqni eshitish (Google yoki Vosk)
+
+    private boolean useGoogle() {
+        return prefs().getBoolean("google", true)
+                && SystemClock.uptimeMillis() >= googleOffUntil
+                && SpeechRecognizer.isRecognitionAvailable(this);
+    }
+
+    /** Keyingi gapni buyruq/javob sifatida tinglaydi: Google bo'lsa — u orqali, bo'lmasa Vosk bilan 8 soniya. */
+    private void listenNext() {
+        if (useGoogle()) { h.post(this::startGoogle); return; }   // Vosk chaqiruvidan tashqarida ishga tushiramiz
+        awaitCommandUntil = SystemClock.uptimeMillis() + COMMAND_WINDOW_MS;
+        beep();
+    }
+
+    /** Telefonda Google ovoz tanish xizmati bo'lsa — o'sha (o'zbekchani yaxshi tushunadi). */
+    private ComponentName googleService() {
+        try {
+            List<ResolveInfo> l = getPackageManager().queryIntentServices(new Intent(RecognitionService.SERVICE_INTERFACE), 0);
+            for (ResolveInfo ri : l)
+                if (ri.serviceInfo != null && "com.google.android.googlequicksearchbox".equals(ri.serviceInfo.packageName))
+                    return new ComponentName(ri.serviceInfo.packageName, ri.serviceInfo.name);
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private final Runnable googleTimeout = () -> {
+        if (google != null) {
+            Bus.log("Google javob bermadi — qaytadan urinib ko'ring.");
+            finishGoogle();
+        }
+    };
+
+    private void startGoogle() {
+        if (google != null || !running) return;
+        stopListening();                                  // Vosk mikrofonni bo'shatadi
+        try {
+            ComponentName svc = googleService();
+            google = svc != null ? SpeechRecognizer.createSpeechRecognizer(this, svc) : SpeechRecognizer.createSpeechRecognizer(this);
+            google.setRecognitionListener(new android.speech.RecognitionListener() {
+                @Override public void onReadyForSpeech(Bundle b) { beep(); }
+                @Override public void onBeginningOfSpeech() {}
+                @Override public void onRmsChanged(float v) {}
+                @Override public void onBufferReceived(byte[] bytes) {}
+                @Override public void onEndOfSpeech() {}
+                @Override public void onPartialResults(Bundle b) {}
+                @Override public void onEvent(int t, Bundle b) {}
+
+                @Override public void onResults(Bundle b) {
+                    ArrayList<String> r = b == null ? null : b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    finishGoogle();
+                    if (r == null || r.isEmpty()) { say("Eshitmadim.", null); return; }
+                    Bus.log("Eshitdim (Google): " + r.get(0) + (r.size() > 1 ? "  [+" + (r.size() - 1) + " variant]" : ""));
+                    onHeard(r, SRC_GOOGLE);
+                }
+
+                @Override public void onError(int e) {
+                    finishGoogle();
+                    if (e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        Bus.log("Google: gap eshitilmadi.");
+                        say("Eshitmadim.", null);
+                        return;
+                    }
+                    // Internet yo'q, o'zbek tili yo'q va h.k. — 5 daqiqa Vosk bilan ishlaymiz
+                    googleOffUntil = SystemClock.uptimeMillis() + 5 * 60_000;
+                    Bus.log("Google ovoz tanish ishlamadi (xato " + e + ") — buyruqni oddiy usulda ayting.");
+                    awaitCommandUntil = SystemClock.uptimeMillis() + COMMAND_WINDOW_MS;
+                    h.postDelayed(JarvisService.this::beep, 600);
+                }
+            });
+            Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "uz-UZ")
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "uz-UZ")
+                    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                    .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            google.startListening(i);
+            h.postDelayed(googleTimeout, 15000);
+        } catch (Exception e) {
+            Bus.log("Google ovoz tanishni ishga tushirib bo'lmadi: " + e.getMessage());
+            googleOffUntil = SystemClock.uptimeMillis() + 5 * 60_000;
+            finishGoogle();
+            awaitCommandUntil = SystemClock.uptimeMillis() + COMMAND_WINDOW_MS;
+            beep();
+        }
+    }
+
+    private void finishGoogle() {
+        h.removeCallbacks(googleTimeout);
+        if (google != null) {
+            try { google.destroy(); } catch (Exception ignored) {}
+            google = null;
+        }
+        // mikrofon bo'shashi uchun biroz kutib, doimiy tinglashni qayta yoqamiz
+        h.postDelayed(this::startListening, 300);
+    }
+
     private void askThen(String question, String suffix) {
         say(question, () -> {
             pendingSuffix = suffix;
             pendingSuffixUntil = SystemClock.uptimeMillis() + CONFIRM_WINDOW_MS;
+            listenNext();
         });
     }
 
     // ------------------------------------------------------------------ buyruqni bajarish
 
-    private void handleCommand(String normalized) {
-        Command c = CommandParser.parse(normalized);
+    private void handleCommand(List<String> normalizedAlts) {
+        Command c = bestCommand(normalizedAlts);
+        if (c == null) {
+            Bus.log("Buyruq: tushunilmadi — " + normalizedAlts.get(0));
+            say("Tushunmadim. Qaytadan ayting.", this::listenNext);
+            return;
+        }
+        execute(c);
+    }
+
+    private void execute(Command c) {
         Bus.log("Buyruq: " + c);
         switch (c.type) {
             case CALL: doCall(c.target); break;
@@ -418,19 +635,24 @@ public class JarvisService extends Service implements RecognitionListener, TextT
                 pendingAction = null; pendingSmsTo = null; pendingSuffix = null; awaitCommandUntil = 0;
                 if (tts != null) tts.stop();
                 afterSpeech.clear();
+                releaseFocus();
                 pausedBySpeech = false;
                 applyPause();
                 break;
             case WIFI:
+                say("Wi-Fi sozlamasini ochyapman.", null);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) launch(new Intent(Settings.Panel.ACTION_WIFI));
                 else launch(new Intent(Settings.ACTION_WIFI_SETTINGS));
                 break;
-            case BLUETOOTH: launch(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); break;
+            case BLUETOOTH:
+                say("Bluetooth sozlamasini ochyapman.", null);
+                launch(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+                break;
             case HELP:
                 say("Men qo'ng'iroq qilaman, SMS yozaman, ilova ochaman, budilnik va taymer qo'yaman, chiroqni yoqaman, vaqtni aytaman.", null);
                 break;
             default:
-                say("Tushunmadim.", null);
+                say("Tushunmadim. Qaytadan ayting.", this::listenNext);
         }
     }
 
@@ -465,6 +687,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             say(ct.name + "ga nima deb yozay?", () -> {
                 pendingSmsTo = ct;
                 pendingSmsUntil = SystemClock.uptimeMillis() + CONFIRM_WINDOW_MS;
+                listenNext();
             });
             return;
         }
@@ -477,6 +700,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         say(ct.name + "ga: " + text + ". Yuboraymi?", () -> {
             pendingAction = () -> sendSms(ct, text);
             pendingUntil = SystemClock.uptimeMillis() + CONFIRM_WINDOW_MS;
+            listenNext();
         });
     }
 
@@ -580,12 +804,12 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         if (name.isEmpty()) { askThen("Qaysi ilovani ochay?", "och"); return; }
         String n = Text.norm(name);
         String flat = n.replace(" ", "");
-        if (n.startsWith("kamera") || n.startsWith("fotoapparat")) { launch(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)); return; }
-        if (n.startsWith("sozlama") || n.startsWith("nastroyka")) { launch(new Intent(Settings.ACTION_SETTINGS)); return; }
+        if (n.startsWith("kamera") || n.startsWith("fotoapparat")) { say("Kamerani ochyapman.", null); launch(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)); return; }
+        if (n.startsWith("sozlama") || n.startsWith("nastroyka")) { say("Sozlamalarni ochyapman.", null); launch(new Intent(Settings.ACTION_SETTINGS)); return; }
         if (n.startsWith("telegram")) { if (!openPackage(TELEGRAM)) say("Telegram o'rnatilmagan.", null); return; }
         for (Map.Entry<String, String[]> e : APP_ALIASES.entrySet()) {
             if (Text.sim(flat, e.getKey()) >= 0.8 || Text.sim(Text.stripSuffix(flat), e.getKey()) >= 0.8) {
-                if (openPackage(e.getValue())) return;
+                if (openPackage(e.getValue())) { say(capitalize(e.getKey()) + " ochilmoqda.", null); return; }
             }
         }
 
@@ -601,7 +825,8 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         }
         if (best == null || bestScore < 0.7) { say(name + " ilovasi topilmadi.", null); return; }
         Intent i = pm.getLaunchIntentForPackage(best.activityInfo.packageName);
-        if (i != null) launch(i);
+        if (i != null && launch(i)) say(best.loadLabel(pm) + " ochilmoqda.", null);
+        else say(name + " ilovasini ochib bo'lmadi.", null);
     }
 
     private String firstInstalled(String... pkgs) {
@@ -645,7 +870,11 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
             for (String id : cm.getCameraIdList()) {
                 Boolean flash = cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-                if (Boolean.TRUE.equals(flash)) { cm.setTorchMode(id, on); return; }
+                if (Boolean.TRUE.equals(flash)) {
+                    cm.setTorchMode(id, on);
+                    say(on ? "Chiroq yoqildi." : "Chiroq o'chirildi.", null);
+                    return;
+                }
             }
             say("Chiroq topilmadi.", null);
         } catch (Exception e) {
@@ -658,6 +887,8 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         try {
             for (int i = 0; i < times; i++)
                 audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, i == times - 1 ? AudioManager.FLAG_SHOW_UI : 0);
+            if (dir == AudioManager.ADJUST_RAISE) say("Ovoz balandlatildi.", null);
+            else if (dir == AudioManager.ADJUST_LOWER) say("Ovoz pasaytirildi.", null);
         } catch (SecurityException e) {
             Bus.log("Ovoz xatosi: " + e.getMessage());
         }
@@ -665,12 +896,14 @@ public class JarvisService extends Service implements RecognitionListener, TextT
 
     // --- qidiruv
     private void doSearch(String q) {
-        if (q.isEmpty()) { say("Nimani qidiray?", null); return; }
+        if (q.isEmpty()) { askThen("Nimani qidiray?", "qidir"); return; }
+        say(q + " — qidiryapman.", null);
         launch(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))));
     }
 
     private void doYoutube(String q) {
         if (q.isEmpty()) { if (!openPackage("com.google.android.youtube")) doSearch("youtube"); return; }
+        say("YouTube'da " + q + " qidiryapman.", null);
         Intent yt = new Intent(Intent.ACTION_SEARCH).setPackage("com.google.android.youtube").putExtra("query", q);
         if (!launch(yt)) launch(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))));
     }
@@ -766,8 +999,9 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             return;
         }
         try {
+            // Oddiy media ovozi: ovoz tugmasi bilan boshqariladi, Samsung'da «yordamchi» ovozi jim bo'lib qolmaydi
             tts.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
         } catch (Exception ignored) {}
         chooseVoice();
@@ -821,6 +1055,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         if (!afterSpeech.containsKey(id)) return;    // allaqachon tugagan
         Runnable r = afterSpeech.remove(id);
         if (afterSpeech.isEmpty()) {
+            releaseFocus();
             // o'z ovozimizni eshitib qolmaslik uchun biroz kutamiz
             h.postDelayed(() -> { if (afterSpeech.isEmpty()) { pausedBySpeech = false; applyPause(); } }, 300);
         }
@@ -831,7 +1066,21 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         Bus.log("Jarvis: " + text);
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();     // javob doim ekranda ham ko'rinadi
         boolean speak = prefs().getBoolean("speak", true);
+        if (speak && !ttsOk && tts != null && !ttsRetried) {
+            // Ovoz dvigateli hali ishga tushmagan — bir soniya kutib qayta urinamiz (aks holda birinchi javoblar jim chiqardi)
+            ttsRetried = true;
+            h.postDelayed(() -> { ttsRetried = false; sayNow(text, after); }, 1200);
+            return;
+        }
+        sayNow(text, after);
+    }
+
+    private boolean ttsRetried;
+
+    private void sayNow(String text, Runnable after) {
+        boolean speak = prefs().getBoolean("speak", true);
         if (!speak || !ttsOk) {
+            if (speak) Bus.log("Ovoz dvigateli tayyor emas — javob faqat ekranda.");
             if (after != null) h.postDelayed(after, 300);
             return;
         }
@@ -843,7 +1092,11 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         afterSpeech.put(id, after);
         pausedBySpeech = true;
         applyPause();
-        int r = tts.speak(ttsRussian ? Text.toCyrillic(text) : text, TextToSpeech.QUEUE_ADD, null, id);
+        requestFocus();
+        Bundle params = new Bundle();
+        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+        int r = tts.speak(ttsRussian ? Text.toCyrillic(text) : text, TextToSpeech.QUEUE_ADD, params, id);
         if (r != TextToSpeech.SUCCESS) {
             // Gapira olmadi — tinglashni to'xtatib qo'ymaslik uchun darhol davom etamiz
             Bus.log("Ovoz chiqmadi (TTS rad etdi).");
@@ -852,5 +1105,22 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         }
         // Ovoz dvigateli javob bermay qolsa ham mikrofon qotib qolmasin
         h.postDelayed(() -> finishUtterance(id), MAX_SPEECH_MS);
+    }
+
+    /** Musiqa yoki video ovozini javob vaqtida pasaytiramiz — javob eshitilmay qolmasin. */
+    private void requestFocus() {
+        try {
+            if (focus == null)
+                focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                        .build();
+            audio.requestAudioFocus(focus);
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseFocus() {
+        try { if (focus != null) audio.abandonAudioFocusRequest(focus); } catch (Exception ignored) {}
     }
 }

@@ -42,7 +42,7 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.2.1-${{ github.run_number }}
-          name: Jarvis 1.2.1 (yig'ish ${{ github.run_number }})
+          tag_name: v1.3-${{ github.run_number }}
+          name: Jarvis 1.3 (yig'ish ${{ github.run_number }})
           body: "Telefonda: Jarvis.apk ni yuklab oling va o'rnating."
           files: Jarvis.apk

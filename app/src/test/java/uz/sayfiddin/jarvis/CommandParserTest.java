@@ -117,6 +117,29 @@ public class CommandParserTest {
         assertFalse(Wake.isNo(tok("bilmadim")));
     }
 
+    /** Vosk so'zni biroz boshqacha eshitsa ham buyruq tushunilishi kerak. */
+    @Test public void misheardWords() {
+        check("qungiroq qil onamga", "CALL [onam]");
+        check("onamga qongirok qil", "CALL [onam]");
+        check("budelnik qoy soat yetti", "ALARM 7:0");
+        check("chirokni yoq", "FLASH_ON");
+        check("ovozni pastaytir", "VOLUME_DOWN");
+        check("taymir besh daqiqa", "TIMER 300:0");
+        check("telegirammni och", "TELEGRAM_OPEN");
+        check("toxta", "STOP");
+        check("sardorga telefon qil", "CALL [sardor]");
+    }
+
+    /** Google ovoz tanish raqam va tinish belgilari bilan qaytaradi. */
+    @Test public void googleStyleText() {
+        check("Soat nechi?", "TIME");
+        check("Chiroqni yoq.", "FLASH_ON");
+        check("Budilnikni 7:30 ga qo'y", "ALARM 7:30");
+        check("5 daqiqaga taymer qo'y", "TIMER 300:0");
+        check("Onamga SMS yoz: uyga ketyapman", "SMS [onam] «uyga ketyapman»");
+        check("Vahob tog'amga qo'ng'iroq qil.", "CALL [vahob togam]");
+    }
+
     @Test public void contactMatching() {
         assertTrue(Text.nameScore(Text.norm("vahob togam"), Text.norm("Vahob tog'am")) >= 0.99);
         assertTrue(Text.nameScore(Text.norm("vahob togam"), Text.norm("Ваҳоб тоғам")) >= 0.99);

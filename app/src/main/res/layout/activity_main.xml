@@ -98,12 +98,25 @@
                 android:text="Saqlash" />
         </LinearLayout>
 
+        <Button
+            android:id="@+id/btnTeach"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Chaqiruv so'zini o'rgatish (3 marta ayting)" />
+
         <CheckBox
             android:id="@+id/cbSpeak"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:checked="true"
             android:text="Ovoz bilan javob bersin" />
+
+        <CheckBox
+            android:id="@+id/cbGoogle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="Buyruqni Google orqali tanish (aniqroq, internet kerak)" />
 
         <Button
             android:id="@+id/btnTest"

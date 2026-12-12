@@ -107,6 +107,8 @@ public class JarvisService extends Service implements RecognitionListener, TextT
     private boolean smsReceiverRegistered;
 
     private long awaitCommandUntil;
+    private String modelInfo = "";
+    private String voiceInfo = "";
 
     // Buyruqni Google orqali tanish (aniqroq). Xato bo'lsa bir muddat Vosk bilan ishlaymiz.
     private SpeechRecognizer google;
@@ -268,6 +270,11 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             Model m = new Model(ModelManager.dir(this).getAbsolutePath());
             if (!running) { m.close(); return; }
             model = m;
+            modelInfo = ModelManager.describe(this);
+            Bus.log("Tinglash modeli: " + modelInfo);
+            if (modelInfo.contains("EMAS"))
+                Bus.log("Diqqat: bu model o'zbekcha emas! «Modelni fayldan qo'shish» bilan vosk-model-small-uz zipini qo'ying "
+                        + "yoki ilovani o'chirib qayta o'rnating — o'zbekcha model o'zi yuklanadi.");
             h.post(this::startListening);
         } catch (Throwable e) {
             Bus.log("Model xatosi: " + e.getMessage());
@@ -283,7 +290,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             speech = new SpeechService(recognizer, 16000.0f);
             if (!speech.startListening(this)) throw new IllegalStateException("mikrofon band");
             applyPause();
-            Bus.state("Tinglayapman. Chaqiruv so'zi: " + wakes());
+            Bus.state("Tinglayapman. Chaqiruv so'zi: " + wakes() + "\n" + langLine());
         } catch (Exception e) {
             stopListening();
             Bus.log("Mikrofon xatosi: " + e.getMessage());
@@ -557,7 +564,13 @@ public class JarvisService extends Service implements RecognitionListener, TextT
                     }
                     // Internet yo'q, o'zbek tili yo'q va h.k. — 5 daqiqa Vosk bilan ishlaymiz
                     googleOffUntil = SystemClock.uptimeMillis() + 5 * 60_000;
-                    Bus.log("Google ovoz tanish ishlamadi (xato " + e + ") — buyruqni oddiy usulda ayting.");
+                    if (e == 12 || e == 13)      // ERROR_LANGUAGE_NOT_SUPPORTED / ERROR_LANGUAGE_UNAVAILABLE
+                        Bus.log("Google bu telefonda o'zbek tilini qo'llamadi — buyruqni o'zbekcha Vosk modeli tinglaydi. "
+                                + "Google ilovasini yangilab, Google → Sozlamalar → Ovoz → Tillar'dan o'zbek tilini qo'shing.");
+                    else if (e == SpeechRecognizer.ERROR_NETWORK || e == SpeechRecognizer.ERROR_NETWORK_TIMEOUT || e == SpeechRecognizer.ERROR_SERVER)
+                        Bus.log("Google uchun internet kerak — hozircha buyruqni o'zbekcha Vosk modeli tinglaydi.");
+                    else
+                        Bus.log("Google ovoz tanish ishlamadi (xato " + e + ") — buyruqni o'zbekcha Vosk modeli tinglaydi.");
                     awaitCommandUntil = SystemClock.uptimeMillis() + COMMAND_WINDOW_MS;
                     h.postDelayed(JarvisService.this::beep, 600);
                 }
@@ -566,10 +579,12 @@ public class JarvisService extends Service implements RecognitionListener, TextT
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "uz-UZ")
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "uz-UZ")
+                    .putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
                     .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                     .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                     .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
             google.startListening(i);
+            Bus.log("Buyruqni Google tinglayapti (til: uz-UZ, o'zbekcha)...");
             h.postDelayed(googleTimeout, 15000);
         } catch (Exception e) {
             Bus.log("Google ovoz tanishni ishga tushirib bo'lmadi: " + e.getMessage());
@@ -1017,6 +1032,7 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             @Override public void onStop(String id, boolean interrupted) { h.post(() -> finishUtterance(id)); }
         });
         ttsOk = true;
+        if (speech != null) Bus.state("Tinglayapman. Chaqiruv so'zi: " + wakes() + "\n" + langLine());
     }
 
     /**
@@ -1034,11 +1050,16 @@ public class JarvisService extends Service implements RecognitionListener, TextT
             if (v != null && v.getFeatures() != null
                     && v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
             ttsRussian = "ru".equals(l.getLanguage());
-            Bus.log("Ovoz tili: " + l + (v != null ? " (" + v.getName() + ")" : ""));
+            String lang = l.getLanguage();
+            voiceInfo = "uz".equals(lang) ? "o'zbekcha" : "tr".equals(lang) ? "turkcha" : "ruscha";
+            Bus.log("Javob ovozi: " + voiceInfo + " (" + l + (v != null ? ", " + v.getName() : "") + ")"
+                    + ("uz".equals(lang) ? "" : ". Telefonda o'zbekcha gapirish ovozi yo'q, shuning uchun javoblar "
+                    + voiceInfo + " talaffuz bilan o'qiladi. Bu faqat gapirish ovozi — sizni tushunishga ta'sir qilmaydi."));
             return;
         }
         try { tts.setLanguage(Locale.getDefault()); } catch (Exception ignored) {}
         ttsRussian = false;
+        voiceInfo = "telefon standarti (" + Locale.getDefault() + ")";
         Bus.log("O'zbek, turk va rus ovozi topilmadi — telefonning standart ovozi ishlatiladi. "
                 + "«Ovoz sozlamalari»da Google ovozini tanlab, turkcha ovozni yuklab oling.");
     }
@@ -1105,6 +1126,16 @@ public class JarvisService extends Service implements RecognitionListener, TextT
         }
         // Ovoz dvigateli javob bermay qolsa ham mikrofon qotib qolmasin
         h.postDelayed(() -> finishUtterance(id), MAX_SPEECH_MS);
+    }
+
+    /** Ekranda: qaysi til bilan tinglayapti va qaysi ovoz bilan gapiryapti. */
+    private String langLine() {
+        String cmd = prefs().getBoolean("google", true) && SpeechRecognizer.isRecognitionAvailable(this)
+                ? (SystemClock.uptimeMillis() < googleOffUntil ? "Vosk (Google vaqtincha ishlamadi)" : "Google, o'zbek tili (uz-UZ)")
+                : "Vosk o'zbekcha model";
+        return "Chaqiruvni tinglash: " + (modelInfo.isEmpty() ? "o'zbekcha model" : modelInfo)
+                + "\nBuyruqni tanish: " + cmd
+                + "\nJavob ovozi: " + (voiceInfo.isEmpty() ? "tayyorlanmoqda" : voiceInfo);
     }
 
     /** Musiqa yoki video ovozini javob vaqtida pasaytiramiz — javob eshitilmay qolmasin. */

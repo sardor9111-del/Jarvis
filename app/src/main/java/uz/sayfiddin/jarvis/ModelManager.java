@@ -3,6 +3,8 @@ package uz.sayfiddin.jarvis;
 import android.content.Context;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.FileReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FilterInputStream;
@@ -98,6 +100,7 @@ public final class ModelManager {
             Bus.progress(100);
             throw new IOException("Bu zip ichida Vosk modeli topilmadi");
         }
+        String name = root == tmp ? "" : root.getName();
         File target = dir(c);
         deleteRec(target);
         if (!root.renameTo(target)) {
@@ -106,8 +109,50 @@ public final class ModelManager {
             throw new IOException("Modelni joyiga qo'yib bo'lmadi");
         }
         deleteRec(tmp);
+        try (FileOutputStream o = new FileOutputStream(new File(target, "jarvis-model.txt"))) {
+            o.write((name.isEmpty() ? "noma'lum" : name).getBytes("UTF-8"));
+        } catch (IOException ignored) {}
         Bus.progress(100);
-        Bus.log("Ovoz modeli tayyor.");
+        Bus.log("Ovoz modeli tayyor: " + describe(c));
+    }
+
+    /**
+     * Telefondagi tinglash modeli qaysi va qaysi tilda. Til modelning lug'atidan tekshiriladi:
+     * o'zbekcha so'zlar («salom», «qanday», «rahmat») bor bo'lsa — o'zbekcha.
+     */
+    public static String describe(Context c) {
+        File d = dir(c);
+        String name = "vosk-model-small-uz-0.22";            // ilova o'zi shu modelni yuklaydi
+        File nf = new File(d, "jarvis-model.txt");
+        if (nf.isFile()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(nf))) {
+                String l = r.readLine();
+                if (l != null && !l.trim().isEmpty()) name = l.trim();
+            } catch (IOException ignored) {}
+        }
+        int lang = uzbekWords(d);
+        String what = lang > 0 ? "o'zbekcha" : lang == 0 ? "O'ZBEKCHA EMAS" : (name.contains("-uz") ? "o'zbekcha" : "tili noma'lum");
+        return name + " (" + what + ")";
+    }
+
+    /** 1 — lug'atda o'zbekcha so'zlar bor, 0 — yo'q, -1 — lug'at fayli topilmadi. */
+    static int uzbekWords(File d) {
+        File[] cand = {new File(d, "graph/words.txt"), new File(d, "words.txt"), new File(d, "graph/phones/words.txt")};
+        for (File f : cand) {
+            if (!f.isFile()) continue;
+            int hits = 0;
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String l;
+                while ((l = r.readLine()) != null) {
+                    int sp = l.indexOf(' ');
+                    String w = sp > 0 ? l.substring(0, sp) : l;
+                    if (w.equals("salom") || w.equals("qanday") || w.equals("rahmat") || w.equals("qilaman")) hits++;
+                    if (hits >= 2) return 1;
+                }
+            } catch (IOException ignored) {}
+            return 0;
+        }
+        return -1;
     }
 
     static void deleteRec(File f) {
